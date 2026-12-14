@@ -13,6 +13,7 @@ Default behaviour is DRY RUN: nothing is written to the peviitor API unless
 from __future__ import annotations
 
 import argparse
+import email.utils
 import html
 import json
 import re
@@ -44,7 +45,12 @@ API_BASE = "https://api.peviitor.ro/v1"
 USER_AGENT = "db-global-technology-srl-python-scraper/1.0 (+https://peviitor.ro)"
 
 PAGE_SIZE = 20
-PAGE_DELAY = 1.0  # be polite to the source; also avoids Workday rate limits
+PAGE_DELAY = 2.0  # be polite to the source; also avoids Workday rate limits
+# Workday answers bursts with 429 and expects a real cool-down: the old
+# 1/2/4s backoff gave up after ~7s (run 49166189473). Without a Retry-After
+# header wait 30s, 60s, then 120s before the final attempt.
+RATE_LIMIT_BACKOFF = (30, 60, 120)
+MAX_RETRY_AFTER = 300  # never trust a Retry-After longer than 5 minutes
 PLACEHOLDERS = {"n/a", "na", "-", "--", "nespecificat", "none", "null"}
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -57,8 +63,43 @@ UPLOADED_FILE = DATA_DIR / "uploaded_urls.txt"
 # ---------------------------------------------------------------------------
 
 
-def http_json(method, url, body=None, timeout=30, attempts=4):
-    """Small JSON HTTP client with retry/backoff for 429 and 5xx responses."""
+def retry_after_seconds(header_value, now=None):
+    """Seconds to wait from a Retry-After header (delta-seconds or HTTP-date),
+    capped at MAX_RETRY_AFTER; None when absent or unparseable."""
+    if not header_value:
+        return None
+    value = str(header_value).strip()
+    if value.isdigit():
+        seconds = int(value)
+    else:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = int((when - (now or datetime.now(timezone.utc))).total_seconds())
+    return max(0, min(seconds, MAX_RETRY_AFTER))
+
+
+def retry_delay(status, attempt, retry_after=None):
+    """Delay before the next attempt (attempt is 0-based)."""
+    if retry_after is not None:
+        return retry_after
+    if status == 429:
+        return RATE_LIMIT_BACKOFF[min(attempt, len(RATE_LIMIT_BACKOFF) - 1)]
+    return 2**attempt
+
+
+def http_json(method, url, body=None, timeout=30, attempts=4, sleep=None):
+    """Small JSON HTTP client with retry/backoff for 429 and 5xx responses.
+
+    429 honours Retry-After; without it waits RATE_LIMIT_BACKOFF (30/60/120s).
+    5xx and network errors keep the short exponential backoff (1/2/4s).
+    No sleep after the final attempt."""
+    sleep = sleep or time.sleep
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     data = None
     if body is not None:
@@ -75,13 +116,15 @@ def http_json(method, url, body=None, timeout=30, attempts=4):
             last_error = error
             if error.code in (400, 401, 403, 404, 405, 415, 422):
                 raise
-            retry_after = error.headers.get("Retry-After")
-            delay = int(retry_after) if retry_after and retry_after.isdigit() else 2**attempt
-            time.sleep(delay)
+            if attempt < attempts - 1:
+                after = retry_after_seconds(error.headers.get("Retry-After") if error.headers else None)
+                delay = retry_delay(error.code, attempt, after)
+                print(f"  HTTP {error.code} from {url} -- retrying in {delay}s ({attempt + 1}/{attempts - 1})")
+                sleep(delay)
         except (urllib.error.URLError, TimeoutError, ValueError) as error:
             last_error = error
             if attempt < attempts - 1:
-                time.sleep(2**attempt)
+                sleep(2**attempt)
     raise last_error
 
 
